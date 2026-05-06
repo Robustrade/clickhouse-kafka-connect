@@ -327,6 +327,10 @@ public class ClickHouseSinkConfig {
         }
     }
 
+    public Map<String, String> getTopicToTableMap() {
+        return topicToTableMap;
+    }
+
     public void addClickHouseSetting(String key, String value, boolean override) {
         if (clickhouseSettings.containsKey(key)) {
             if (override) {
