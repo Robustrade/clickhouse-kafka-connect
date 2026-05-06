@@ -60,6 +60,7 @@ public class ClickHouseSinkConfig {
     public static final String AUTO_EVOLVE = "auto.evolve";
     public static final String AUTO_EVOLVE_DDL_REFRESH_RETRIES = "auto.evolve.ddl.refresh.retries";
     public static final String AUTO_EVOLVE_STRUCT_TO_JSON = "auto.evolve.struct.to.json";
+    public static final String AUTO_EVOLVE_DEBEZIUM_JSON_TO_JSON = "auto.evolve.debezium.json.to.json";
     public static final String CONNECTOR_RETRY_TIMEOUT = "errors.retry.timeout";
 
     public static final long MINIMAL_RETRY_TIMEOUT_THR_WARN = TimeUnit.SECONDS.toMillis(10);
@@ -116,6 +117,7 @@ public class ClickHouseSinkConfig {
     private final boolean autoEvolve;
     private final int autoEvolveDdlRefreshRetries;
     private final boolean autoEvolveStructToJson;
+    private final boolean autoEvolveDebeziumJsonToJson;
     private final boolean binaryFormatWrtiteJsonAsString;
     private final String sslSocketSni;
 
@@ -305,6 +307,7 @@ public class ClickHouseSinkConfig {
         this.autoEvolve = Boolean.parseBoolean(props.getOrDefault(AUTO_EVOLVE, "false"));
         this.autoEvolveDdlRefreshRetries = Integer.parseInt(props.getOrDefault(AUTO_EVOLVE_DDL_REFRESH_RETRIES, "3"));
         this.autoEvolveStructToJson = Boolean.parseBoolean(props.getOrDefault(AUTO_EVOLVE_STRUCT_TO_JSON, "false"));
+        this.autoEvolveDebeziumJsonToJson = Boolean.parseBoolean(props.getOrDefault(AUTO_EVOLVE_DEBEZIUM_JSON_TO_JSON, "false"));
 
         String jsonAsString = getClickhouseSettings().get("input_format_binary_read_json_as_string");
         this.binaryFormatWrtiteJsonAsString = jsonAsString != null && (jsonAsString.equalsIgnoreCase("true") || jsonAsString.equals("1"));
@@ -325,6 +328,10 @@ public class ClickHouseSinkConfig {
         } catch (Exception e) {
             LOGGER.warn("Failed to validate some configuration", e);
         }
+    }
+
+    public boolean isAutoEvolveDebeziumJsonToJson() {
+        return autoEvolveDebeziumJsonToJson;
     }
 
     public void addClickHouseSetting(String key, String value, boolean override) {
@@ -735,6 +742,16 @@ public class ClickHouseSinkConfig {
                 ++ddlOrderInGroup,
                 ConfigDef.Width.SHORT,
                 "Map STRUCT to JSON"
+        );
+        configDef.define(AUTO_EVOLVE_DEBEZIUM_JSON_TO_JSON,
+                ConfigDef.Type.BOOLEAN,
+                false,
+                ConfigDef.Importance.MEDIUM,
+                "Whether to map Debezium JSON fields (io.debezium.data.Json) to ClickHouse JSON columns during schema evolution. default: false",
+                ddlGroup,
+                ++ddlOrderInGroup,
+                ConfigDef.Width.SHORT,
+                "Map Debezium JSON to ClickHouse JSON"
         );
         return configDef;
     }
