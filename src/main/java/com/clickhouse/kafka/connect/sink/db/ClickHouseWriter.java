@@ -141,10 +141,14 @@ public class ClickHouseWriter implements DBWriter {
         }
 
         LOGGER.debug("Ping was successful.");
-        this.updateMapping(csc.getDatabase());
-        if (mapping.isEmpty()) {
-            LOGGER.error("Did not find any tables in destination Please create before running.");
-            return false;
+        if (csc.getTopicToTableMap().isEmpty()) {
+            LOGGER.info("No topic2TableMap configured — tables will be described on demand (lazy mode).");
+        } else {
+            this.updateMapping(csc.getDatabase());
+            if (mapping.isEmpty()) {
+                LOGGER.error("Did not find any tables in destination Please create before running.");
+                return false;
+            }
         }
 
         startBackgroundTableSync(csc.getDatabase());
@@ -162,11 +166,12 @@ public class ClickHouseWriter implements DBWriter {
         LOGGER.debug("Update table mapping.");
 
         try {
-            // Getting tables from ClickHouse
-            List<Table> tableList = this.chc.extractTablesMapping(database, this.mapping);
-            // Adding new tables to mapping, or update existing tables
-            // TODO: check Kafka Connect's topics name or topics regex config and
-            // only add tables to in-memory mapping that matches the topics we consume.
+            Set<String> targetTables = new java.util.HashSet<>(csc.getTopicToTableMap().values());
+            if (targetTables.isEmpty()) {
+                // Lazy mode: no topic2TableMap configured; tables are described on demand in getTable().
+                return false;
+            }
+            List<Table> tableList = this.chc.extractTablesMapping(database, this.mapping, targetTables);
             for (Table table : tableList) {
                 this.mapping.put(table.getFullName(), table);
             }
@@ -1463,6 +1468,9 @@ public class ClickHouseWriter implements DBWriter {
             } else {
                 String cleanTopicName = Utils.getMappedOrTopicTableName(topic, csc.getTopicToTableMap());
                 table = chc.describeTable(database, cleanTopicName.replace("`", "").trim());
+                if (table != null) {
+                    this.mapping.put(tableName, table);
+                }
             }
         }
 

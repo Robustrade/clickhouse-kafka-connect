@@ -311,21 +311,33 @@ public class ClickHouseHelperClient implements AutoCloseable {
     }
 
     public List<Table> showTables(String database) {
+        return showTables(database, java.util.Collections.emptySet());
+    }
+
+    public List<Table> showTables(String database, Set<String> tableFilter) {
         if (useClientV2) {
-            return showTablesV2(database);
+            return showTablesV2(database, tableFilter);
         } else {
-            return showTablesV1(database);
+            return showTablesV1(database, tableFilter);
         }
     }
 
     public List<Table> showTablesV1(String database) {
+        return showTablesV1(database, java.util.Collections.emptySet());
+    }
+
+    public List<Table> showTablesV1(String database, Set<String> tableFilter) {
         List<Table> tables = new ArrayList<>();
+        String tableCondition = buildTableInClause(tableFilter);
+        String query = String.format(
+                "select database, table, count(*) as col_count from system.columns where database = '%s'%s group by database, table",
+                database, tableCondition);
         try (ClickHouseClient client = ClickHouseClient.builder()
                 .options(getDefaultClientOptions())
                 .nodeSelector(ClickHouseNodeSelector.of(ClickHouseProtocol.HTTP))
                 .build();
              ClickHouseResponse response = client.read(server)
-                     .query(String.format("select database, table, count(*) as col_count from system.columns where database = '%s' group by database, table", database))
+                     .query(query)
                      .format(ClickHouseFormat.RowBinaryWithNamesAndTypes)
                      .executeAndWait()) {
             for (ClickHouseRecord r : response.records()) {
@@ -341,8 +353,16 @@ public class ClickHouseHelperClient implements AutoCloseable {
     }
 
     public List<Table> showTablesV2(String database) {
+        return showTablesV2(database, java.util.Collections.emptySet());
+    }
+
+    public List<Table> showTablesV2(String database, Set<String> tableFilter) {
         List<Table> tablesList = new ArrayList<>();
-        try (Records records = queryV2(String.format("select database, table, count(*) as col_count from system.columns where database = '%s' group by database, table", database))) {
+        String tableCondition = buildTableInClause(tableFilter);
+        String query = String.format(
+                "select database, table, count(*) as col_count from system.columns where database = '%s'%s group by database, table",
+                database, tableCondition);
+        try (Records records = queryV2(query)) {
             for (GenericRecord record : records) {
                 String databaseName = record.getString(1);
                 String tableName = record.getString(2);
@@ -354,6 +374,21 @@ public class ClickHouseHelperClient implements AutoCloseable {
             LOGGER.error("Failed in show tables", e);
         }
         return tablesList;
+    }
+
+    private String buildTableInClause(Set<String> tableFilter) {
+        if (tableFilter == null || tableFilter.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(" AND table IN (");
+        boolean first = true;
+        for (String t : tableFilter) {
+            if (!first) sb.append(',');
+            sb.append('\'').append(t.replace("'", "\\'")).append('\'');
+            first = false;
+        }
+        sb.append(')');
+        return sb.toString();
     }
 
     public Table describeTable(String database, String tableName) {
@@ -514,8 +549,12 @@ public class ClickHouseHelperClient implements AutoCloseable {
     }
 
     public List<Table> extractTablesMapping(String database, Map<String, Table> cache) {
+        return extractTablesMapping(database, cache, java.util.Collections.emptySet());
+    }
+
+    public List<Table> extractTablesMapping(String database, Map<String, Table> cache, Set<String> tableFilter) {
         List<Table> tableList = new ArrayList<>();
-        for (Table table : showTables(database)) {
+        for (Table table : showTables(database, tableFilter)) {
             // (Full) Table names are escaped in the cache
             String escapedTableName = Utils.escapeTableName(database, table.getCleanName());
 
