@@ -62,6 +62,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -80,6 +81,9 @@ public class ClickHouseWriter implements DBWriter {
 
     private ClickHouseHelperClient chc = null;
     private ClickHouseSinkConfig csc = null;
+
+    // One lock per table within the same JVM — prevents same-pod concurrent ALTERs.
+    private static final ConcurrentHashMap<String, ReentrantLock> DDL_LOCKS = new ConcurrentHashMap<>();
 
     private final Map<String, Table> mapping;
     private final AtomicBoolean isUpdateMappingRunning = new AtomicBoolean(false);
@@ -876,34 +880,51 @@ public class ClickHouseWriter implements DBWriter {
                     "Schemaless or string records are not supported with auto.evolve=true.");
         }
 
+        // Fast path: no missing columns, no lock needed.
         Set<String> missingColumns = table.getMissingColumns(allFields.keySet());
-
         if (missingColumns.isEmpty()) {
             return table;
         }
 
-        LOGGER.info("Detected {} new field(s) not present in table {}: {}", missingColumns.size(), table.getName(), missingColumns);
-
-        List<String> columnDefs = new ArrayList<>();
-
-        for (String fieldName : missingColumns) {
-            Schema fieldSchema = allFields.get(fieldName);
-            if (fieldSchema == null) {
-                continue;
+        // Serialize same-JVM tasks on a per-table lock to avoid concurrent ALTER storms.
+        String lockKey = table.getDatabase() + "." + table.getCleanName();
+        ReentrantLock lock = DDL_LOCKS.computeIfAbsent(lockKey, k -> new ReentrantLock());
+        lock.lock();
+        try {
+            // Double-check: another task in this JVM may have already added the columns.
+            Table fresh = chc.describeTable(table.getDatabase(), table.getCleanName());
+            if (fresh != null) {
+                this.mapping.put(Utils.escapeTableName(table.getDatabase(), table.getCleanName()), fresh);
+                table = fresh;
+            }
+            missingColumns = table.getMissingColumns(allFields.keySet());
+            if (missingColumns.isEmpty()) {
+                return table;
             }
 
-            String chType = Column.connectTypeToClickHouseType(fieldSchema, csc.isAutoEvolveStructToJson());
-            String defaultExpr = Column.defaultExpressionForType(chType);
-            columnDefs.add(String.format("%s %s%s", Utils.escapeName(fieldName), chType, defaultExpr));
-        }
+            LOGGER.info("Detected {} new field(s) not present in table {}: {}", missingColumns.size(), table.getName(), missingColumns);
 
-        if (!columnDefs.isEmpty()) {
-            chc.alterTableAddColumns(table.getDatabase(), table.getCleanName(), columnDefs, csc.getClickhouseSettings());
-            LOGGER.info("Schema evolution complete for table {}. Added columns: {}", table.getName(), columnDefs);
-            table = refreshTableAfterDDL(table, missingColumns);
-        }
+            List<String> columnDefs = new ArrayList<>();
+            for (String fieldName : missingColumns) {
+                Schema fieldSchema = allFields.get(fieldName);
+                if (fieldSchema == null) {
+                    continue;
+                }
+                String chType = Column.connectTypeToClickHouseType(fieldSchema, csc.isAutoEvolveStructToJson(), csc.isAutoEvolveDebeziumJsonToJson());
+                String defaultExpr = Column.defaultExpressionForType(chType);
+                columnDefs.add(String.format("%s %s%s", Utils.escapeName(fieldName), chType, defaultExpr));
+            }
 
-        return table;
+            if (!columnDefs.isEmpty()) {
+                chc.alterTableAddColumns(table.getDatabase(), table.getCleanName(), columnDefs, csc.getClickhouseSettings());
+                LOGGER.info("Schema evolution complete for table {}. Added columns: {}", table.getName(), columnDefs);
+                table = refreshTableAfterDDL(table, missingColumns);
+            }
+
+            return table;
+        } finally {
+            lock.unlock();
+        }
     }
 
     private static final long DDL_REFRESH_BACKOFF_MS = 200;

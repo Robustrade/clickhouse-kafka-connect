@@ -484,32 +484,59 @@ public class ClickHouseHelperClient implements AutoCloseable {
         }
     }
 
+    // ClickHouse error code for concurrent/unfinished ALTER operations — explicitly retriable.
+    private static final int CANNOT_ASSIGN_ALTER = 517;
+    private static final int MAX_ALTER_RETRIES = 10;
+    private static final long ALTER_RETRY_BASE_MS = 500;
+
     private void alterTableAddColumnV1(String sql, Map<String, String> clickhouseSettings) {
-        try (ClickHouseClient client = ClickHouseClient.builder()
-                .options(getDefaultClientOptions())
-                .nodeSelector(ClickHouseNodeSelector.of(ClickHouseProtocol.HTTP))
-                .build()) {
-            ClickHouseRequest<?> request = client.read(server).query(sql).set("alter_sync", "1");
-            for (Map.Entry<String, String> entry : clickhouseSettings.entrySet()) {
-                request.set(entry.getKey(), entry.getValue());
+        for (int attempt = 0; attempt <= MAX_ALTER_RETRIES; attempt++) {
+            try (ClickHouseClient client = ClickHouseClient.builder()
+                    .options(getDefaultClientOptions())
+                    .nodeSelector(ClickHouseNodeSelector.of(ClickHouseProtocol.HTTP))
+                    .build()) {
+                ClickHouseRequest<?> request = client.read(server).query(sql).set("alter_sync", "1");
+                for (Map.Entry<String, String> entry : clickhouseSettings.entrySet()) {
+                    request.set(entry.getKey(), entry.getValue());
+                }
+                try (ClickHouseResponse response = request.executeAndWait()) {
+                    // DDL executed; alter_sync=1 waits for the local replica to apply
+                    return;
+                }
+            } catch (ClickHouseException e) {
+                if (e.getErrorCode() == CANNOT_ASSIGN_ALTER && attempt < MAX_ALTER_RETRIES) {
+                    long backoff = ALTER_RETRY_BASE_MS * (1L << Math.min(attempt, 5));
+                    LOGGER.warn("ALTER TABLE hit CANNOT_ASSIGN_ALTER (attempt {}/{}), retrying in {}ms",
+                            attempt + 1, MAX_ALTER_RETRIES, backoff);
+                    try { Thread.sleep(backoff); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                } else {
+                    throw new RuntimeException("Failed to execute ALTER TABLE: " + sql, e);
+                }
             }
-            try (ClickHouseResponse response = request.executeAndWait()) {
-                // DDL executed; alter_sync=1 waits for the local replica to apply
-            }
-        } catch (ClickHouseException e) {
-            throw new RuntimeException("Failed to execute ALTER TABLE: " + sql, e);
         }
     }
 
     private void alterTableAddColumnV2(String sql, Map<String, String> clickhouseSettings) {
-        QuerySettings settings = new QuerySettings().serverSetting("alter_sync", "1");
-        for (Map.Entry<String, String> entry : clickhouseSettings.entrySet()) {
-            settings.serverSetting(entry.getKey(), entry.getValue());
-        }
-        try (QueryResponse response = client.query(sql, settings).get()) {
-            // DDL executed; alter_sync=1 waits for the local replica to apply
-        } catch (Exception e) {
-            throw new RuntimeException("Failed to execute ALTER TABLE: " + sql, e);
+        for (int attempt = 0; attempt <= MAX_ALTER_RETRIES; attempt++) {
+            QuerySettings settings = new QuerySettings().serverSetting("alter_sync", "1");
+            for (Map.Entry<String, String> entry : clickhouseSettings.entrySet()) {
+                settings.serverSetting(entry.getKey(), entry.getValue());
+            }
+            try (QueryResponse response = client.query(sql, settings).get()) {
+                // DDL executed; alter_sync=1 waits for the local replica to apply
+                return;
+            } catch (Exception e) {
+                Throwable cause = e.getCause() != null ? e.getCause() : e;
+                if (cause.getMessage() != null && cause.getMessage().contains("Code: " + CANNOT_ASSIGN_ALTER)
+                        && attempt < MAX_ALTER_RETRIES) {
+                    long backoff = ALTER_RETRY_BASE_MS * (1L << Math.min(attempt, 5));
+                    LOGGER.warn("ALTER TABLE hit CANNOT_ASSIGN_ALTER (attempt {}/{}), retrying in {}ms",
+                            attempt + 1, MAX_ALTER_RETRIES, backoff);
+                    try { Thread.sleep(backoff); } catch (InterruptedException ie) { Thread.currentThread().interrupt(); }
+                } else {
+                    throw new RuntimeException("Failed to execute ALTER TABLE: " + sql, e);
+                }
+            }
         }
     }
 

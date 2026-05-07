@@ -375,24 +375,31 @@ public class Column {
     }
 
     public static String connectTypeToClickHouseType(Schema connectSchema) {
-        return connectTypeToClickHouseType(connectSchema, false);
+        return connectTypeToClickHouseType(connectSchema, false, false);
     }
 
     public static String connectTypeToClickHouseType(Schema connectSchema, boolean structToJson) {
-        String baseType = resolveBaseType(connectSchema, structToJson);
+        return connectTypeToClickHouseType(connectSchema, structToJson, false);
+    }
 
-        // ClickHouse forbids Nullable wrapping for Array, Map, and Variant types.
-        if (connectSchema.type() == Schema.Type.ARRAY || connectSchema.type() == Schema.Type.MAP || baseType.startsWith("Variant(")) {
+    public static String connectTypeToClickHouseType(Schema connectSchema, boolean structToJson, boolean debeziumJsonToJson) {
+        String baseType = resolveBaseType(connectSchema, structToJson, debeziumJsonToJson);
+
+        // ClickHouse forbids Nullable wrapping for Array, Map, Variant, and JSON types.
+        if (connectSchema.type() == Schema.Type.ARRAY || connectSchema.type() == Schema.Type.MAP
+                || baseType.startsWith("Variant(") || baseType.equals("JSON")) {
             return baseType;
         }
 
         return "Nullable(" + baseType + ")";
     }
 
-    private static String resolveBaseType(Schema connectSchema, boolean structToJson) {
+    private static String resolveBaseType(Schema connectSchema, boolean structToJson, boolean debeziumJsonToJson) {
         // Check logical types first (same pattern as JDBC connector)
         if (connectSchema.name() != null) {
             switch (connectSchema.name()) {
+                case "io.debezium.data.Json":
+                    return debeziumJsonToJson ? "JSON" : "String";
                 case Decimal.LOGICAL_NAME:
                     int precision = DECIMAL128_MAX_PRECISION;
                     int scale = 0;
@@ -433,15 +440,15 @@ public class Column {
                 if (connectSchema.valueSchema() == null) {
                     return "Array(String)";
                 }
-                String elementType = connectTypeToClickHouseType(connectSchema.valueSchema(), structToJson);
+                String elementType = connectTypeToClickHouseType(connectSchema.valueSchema(), structToJson, debeziumJsonToJson);
                 return "Array(" + elementType + ")";
             case MAP:
-                String keyType = resolveBaseType(connectSchema.keySchema(), structToJson);
-                String valType = connectTypeToClickHouseType(connectSchema.valueSchema(), structToJson);
+                String keyType = resolveBaseType(connectSchema.keySchema(), structToJson, debeziumJsonToJson);
+                String valType = connectTypeToClickHouseType(connectSchema.valueSchema(), structToJson, debeziumJsonToJson);
                 return "Map(" + keyType + ", " + valType + ")";
             case STRUCT:
                 if (isUnionSchema(connectSchema)) {
-                    return resolveUnionType(connectSchema, structToJson);
+                    return resolveUnionType(connectSchema, structToJson, debeziumJsonToJson);
                 }
                 if (structToJson) {
                     return "JSON";
@@ -466,14 +473,14 @@ public class Column {
             "Date32", "DateTime64(3)"
     );
 
-    private static String resolveUnionType(Schema connectSchema, boolean structToJson) {
+    private static String resolveUnionType(Schema connectSchema, boolean structToJson, boolean debeziumJsonToJson) {
         if (connectSchema.fields() == null || connectSchema.fields().isEmpty()) {
             return "String";
         }
 
         LinkedHashSet<String> chTypes = new LinkedHashSet<>();
         for (Field field : connectSchema.fields()) {
-            chTypes.add(resolveBaseType(field.schema(), structToJson));
+            chTypes.add(resolveBaseType(field.schema(), structToJson, debeziumJsonToJson));
         }
 
         // All branches resolve to the same ClickHouse type (e.g. union(string, bytes) → String)
@@ -550,12 +557,14 @@ public class Column {
         ) + "}";
     }
 
-    // Returns a DEFAULT expression for non-Nullable types (Array, Map) so RowBinaryWithDefaults can handle missing fields.
+    // Returns a DEFAULT expression for non-Nullable types (Array, Map, JSON) so RowBinaryWithDefaults can handle missing fields.
     public static String defaultExpressionForType(String chType) {
         if (chType.startsWith("Array(")) {
             return " DEFAULT []";
         } else if (chType.startsWith("Map(")) {
             return " DEFAULT map()";
+        } else if (chType.equals("JSON")) {
+            return " DEFAULT '{}'";
         }
         return "";
     }
